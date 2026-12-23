@@ -30,6 +30,38 @@ from src.models.lear import FEATURE_COLUMNS
 LOG_DIR = Path("forecast_log")
 LOG_FILE = LOG_DIR / "forecasts.jsonl"
 N_AHEAD = 32  # 8 h: outlasts the longest observed gap between cron runs (ADR-034)
+DA_FALLBACK_MAX_DAYS = 7
+
+
+def _persist_missing_day_ahead(
+    da_raw: pd.Series[float], targets: pd.DatetimeIndex
+) -> tuple[pd.Series[float], dict[pd.Timestamp, str]]:
+    """Day-ahead price for each target ISP; a target whose auction result is
+    not cached (the ENTSO-E fetch failed) gets the same ISP from the most
+    recent cached day, at most DA_FALLBACK_MAX_DAYS back.
+
+    Returns the target series and {target: source ISP} for every filled
+    target, so the log can say which forecasts ran on persisted inputs.
+    """
+    exact = da_raw.reindex(targets)
+    sources: dict[pd.Timestamp, str] = {}
+    for ts in exact.index[exact.isna()]:
+        for k in range(1, DA_FALLBACK_MAX_DAYS + 1):
+            src = ts - pd.Timedelta(days=k)
+            value = da_raw.get(src)
+            if value is not None and pd.notna(value):
+                exact[ts] = value
+                sources[ts] = src.isoformat()
+                break
+    return exact, sources
+
+
+def _failed_fetches() -> list[str]:
+    """Fetch chunks the workflow's backfill step could not refresh this run."""
+    if not cache.FETCH_STATUS_FILE.exists():
+        return []
+    status = json.loads(cache.FETCH_STATUS_FILE.read_text(encoding="utf-8"))
+    return [str(c) for c in status.get("failed_chunks", [])]
 
 
 def _regulation_state_probs(quantiles: dict[str, float]) -> dict[str, float]:
@@ -101,10 +133,21 @@ def main() -> None:
         print("No day-ahead price data. Run data fetchers first.")
         return
     da_raw = da_cached["day_ahead_price"]
-    # ffill bridges the pre-2025-10 hourly DA onto the 15-min grid; target rows
-    # take exact values only, so a missing auction result is NaN, never a stale carry.
+    # ffill bridges the pre-2025-10 hourly DA onto the 15-min grid. Target rows
+    # take exact values, so an unpublished auction result stays NaN and the ISP is
+    # skipped (ADR-034). Only when this run's day-ahead fetch failed does a missing
+    # target fall back to the latest cached day, flagged in its log entry (ADR-035).
     da = da_raw.reindex(grid, method="ffill")
-    da.loc[targets_idx] = da_raw.reindex(targets_idx)
+    failed_fetches = _failed_fetches()
+    if failed_fetches:
+        print(f"FALLBACK: cached data used for failed fetches {failed_fetches}")
+    da_persisted: dict[pd.Timestamp, str] = {}
+    if any(c.startswith("day_ahead") for c in failed_fetches):
+        da_targets, da_persisted = _persist_missing_day_ahead(da_raw, targets_idx)
+        print(f"FALLBACK: {len(da_persisted)} target ISPs use persisted day-ahead prices")
+    else:
+        da_targets = da_raw.reindex(targets_idx)
+    da.loc[targets_idx] = da_targets
 
     # as_of: every target is decided now, not at its own ISP start (ADR-034).
     X = build_features(prices_ext, day_ahead=da, as_of=run_ts)
@@ -145,6 +188,15 @@ def main() -> None:
             "regulation_state": reg_state,
             "dispatch_recommendation": dispatch,
         }
+        # Degraded inputs are recorded, not hidden: the public record is the product.
+        fallback: dict[str, object] = {}
+        if failed_fetches:
+            fallback["failed_fetches"] = failed_fetches
+            fallback["latest_settled_isp"] = prices.index[-1].isoformat()
+        if isp_ts in da_persisted:
+            fallback["day_ahead_price_from"] = da_persisted[isp_ts]
+        if fallback:
+            entry["fallback"] = fallback
         forecasts.append(entry)
 
     with open(LOG_FILE, "a") as f:

@@ -1375,3 +1375,31 @@ signal; the app shows the latest-issued forecast per target, and the log keeps
 `forecast_issued_at` so the track record can be segmented by lead time.
 Target ISPs whose day-ahead price is not yet published are skipped, never
 filled.
+
+## ADR-035 — Live forecast: retry ENTSO-E 5xx, persisted cache, flagged fallback
+
+**Date**: 2026-12-23
+**Status**: accepted (amends the last line of ADR-034)
+
+**Problem.** 21 of the last 200 `live-forecast` runs (6 Nov to 23 Dec 2026)
+failed. ENTSO-E's web-api returned HTTP 599/527 on day-ahead (A44) and
+imbalance (A85) fetches. `backfill_history` logs a failed chunk and carries
+on, but every run starts with an empty cache (data/ is never committed, R7), so
+the training months lost their day-ahead column and `QuantileGBM.fit` raised
+"needs day_ahead_price". entsoe-py's own retry covers connection errors only.
+Separately, the R7 guard step flagged every run that made no commit: on a
+shallow clone `git log -1 --name-only` lists the whole tree, data/.gitkeep
+included.
+
+**Decision.** (1) `src.data.entsoe` retries HTTP 5xx twice (5 s, 20 s); 4xx
+fail at once. (2) `data/processed` persists between runs via actions/cache;
+months still filling are always re-fetched (`--force-from`), older months come
+from the cache, months before the 90-day window are pruned. A failed fetch
+therefore leaves the last cached prices in place. (3) `backfill_history`
+writes the failed chunks to `data/fetch_status.json`. When that lists a
+day-ahead chunk, a target ISP with no cached auction result takes the same ISP
+from the latest cached day (at most 7 days back). (4) Any entry built after a
+failed fetch carries a `fallback` object in `forecasts.jsonl` (failed chunks,
+latest settled ISP, and `day_ahead_price_from` where persisted). Degraded
+inputs are recorded, never hidden. Without a fetch failure, ADR-034 holds:
+unpublished day-ahead targets are skipped, never filled.

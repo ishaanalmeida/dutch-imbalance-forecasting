@@ -18,6 +18,7 @@ Usage:
 from __future__ import annotations
 
 import argparse
+import json
 import sys
 import time
 from collections.abc import Callable
@@ -59,9 +60,13 @@ def _backfill(
     start: datetime,
     end: datetime,
     force: bool,
-) -> None:
+    force_from: datetime | None = None,
+) -> list[str]:
+    """Returns the chunks that failed, as `label start..end`."""
+    failed: list[str] = []
     for chunk_start, chunk_end in _chunks(start, end):
-        if not force and _already_covered(dataset, chunk_start, chunk_end, resolution_minutes):
+        forced = force or (force_from is not None and chunk_end > force_from)
+        if not forced and _already_covered(dataset, chunk_start, chunk_end, resolution_minutes):
             print(f"[{label}] {chunk_start:%Y-%m-%d}..{chunk_end:%Y-%m-%d}: already covered, skip")
             continue
         print(f"[{label}] {chunk_start:%Y-%m-%d}..{chunk_end:%Y-%m-%d}: fetching...", end=" ")
@@ -74,9 +79,11 @@ def _backfill(
             # window) must not abort a multi-month backfill -- report and
             # keep going, the chunk stays un-covered and a re-run retries it.
             print(f"FAILED: {exc!r}")
+            failed.append(f"{label} {chunk_start:%Y-%m-%d}..{chunk_end:%Y-%m-%d}")
         else:
             print(f"{len(result)} rows")
         time.sleep(_DELAY_SECONDS)
+    return failed
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -87,14 +94,25 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--force", action="store_true", help="re-fetch chunks even if already cached"
     )
+    parser.add_argument(
+        "--force-from",
+        help="YYYY-MM-DD, UTC: always re-fetch chunks ending after this date (the live "
+        "job's persisted cache would otherwise skip the still-filling current month)",
+    )
     args = parser.parse_args(argv)
 
     load_env()
     start = datetime.strptime(args.start, "%Y-%m-%d").replace(tzinfo=UTC)
     end = datetime.strptime(args.end, "%Y-%m-%d").replace(tzinfo=UTC)
+    force_from = (
+        datetime.strptime(args.force_from, "%Y-%m-%d").replace(tzinfo=UTC)
+        if args.force_from
+        else None
+    )
 
+    failed: list[str] = []
     if args.dataset in ("imbalance", "both"):
-        _backfill(
+        failed += _backfill(
             "imbalance",
             "imbalance_prices",
             15,
@@ -102,9 +120,10 @@ def main(argv: list[str] | None = None) -> int:
             start,
             end,
             args.force,
+            force_from,
         )
     if args.dataset in ("day_ahead", "both"):
-        _backfill(
+        failed += _backfill(
             "day_ahead",
             "day_ahead_price",
             60,
@@ -112,7 +131,13 @@ def main(argv: list[str] | None = None) -> int:
             start,
             end,
             args.force,
+            force_from,
         )
+    cache.FETCH_STATUS_FILE.parent.mkdir(parents=True, exist_ok=True)
+    cache.FETCH_STATUS_FILE.write_text(
+        json.dumps({"run_at": datetime.now(UTC).isoformat(), "failed_chunks": failed}),
+        encoding="utf-8",
+    )
     return 0
 
 
