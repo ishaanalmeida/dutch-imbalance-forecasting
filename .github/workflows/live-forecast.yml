@@ -24,7 +24,7 @@ concurrency:
 jobs:
   forecast:
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 25  # room for ENTSO-E 5xx retries on a cache miss
 
     steps:
       - uses: actions/checkout@v4
@@ -37,17 +37,43 @@ jobs:
       - name: Sync dependencies
         run: uv sync --locked --dev
 
+      # The processed price cache persists between runs (never committed, R7), so
+      # when an ENTSO-E fetch fails after retries the job falls back to the last
+      # cached prices instead of training without day-ahead data. The job logs
+      # every fallback in forecasts.jsonl.
+      - name: Restore price cache
+        uses: actions/cache/restore@v4
+        with:
+          path: data/processed
+          key: entsoe-processed-${{ github.run_id }}
+          restore-keys: entsoe-processed-
+
       - name: Fetch recent data (last 3 months)
         env:
           ENTSOE_API_TOKEN: ${{ secrets.ENTSOE_API_TOKEN }}
         run: |
           set -euo pipefail
           START=$(date -u -d "90 days ago" +%Y-%m-%d)
+          # Keep the training window at ~90 days: drop cached months before START's month.
+          for f in data/processed/*/*.parquet; do
+            [ -e "$f" ] || continue
+            if [[ "$(basename "$f" .parquet)" < "${START:0:7}" ]]; then rm "$f"; fi
+          done
           # END is exclusive: +2 days pulls today's and tomorrow's day-ahead
           # prices (published D-1), which the next-ISP features need.
           END=$(date -u -d "2 days" +%Y-%m-%d)
-          echo "Fetching $START to $END"
-          uv run python -m scripts.backfill_history both "$START" "$END"
+          # Months still filling (incl. last month's final days) are always
+          # re-fetched; older months come from the restored cache when covered.
+          FORCE_FROM=$(date -u -d "3 days ago" +%Y-%m-01)
+          echo "Fetching $START to $END (forced from $FORCE_FROM)"
+          uv run python -m scripts.backfill_history both "$START" "$END" --force-from "$FORCE_FROM"
+
+      - name: Save price cache
+        if: always()
+        uses: actions/cache/save@v4
+        with:
+          path: data/processed
+          key: entsoe-processed-${{ github.run_id }}
 
       - name: Produce forecast
         env:
@@ -74,7 +100,10 @@ jobs:
         if: always()
         run: |
           set -euo pipefail
-          if git log --name-only --pretty=format: -1 | grep -q '^data/'; then
+          # Diff against the checked-out commit: on a shallow clone with no new
+          # commit, `git log -1 --name-only` lists the whole tree (data/.gitkeep
+          # included) and falsely flagged every run that logged nothing.
+          if git diff --name-only "$GITHUB_SHA" HEAD | grep -q '^data/'; then
             echo "::error::A commit touched data/ — R7 violation."
             exit 1
           fi

@@ -18,6 +18,9 @@ from typing import cast
 import pandas as pd
 
 DATA_ROOT = Path(__file__).resolve().parents[2] / "data"
+# Written by scripts.backfill_history each run, read by src.jobs.live_forecast
+# so a forecast built on stale cached data says so in the log.
+FETCH_STATUS_FILE = DATA_ROOT / "fetch_status.json"
 
 
 def _raw_dir(source: str) -> Path:
