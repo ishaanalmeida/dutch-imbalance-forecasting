@@ -133,20 +133,17 @@ def main() -> None:
         print("No day-ahead price data. Run data fetchers first.")
         return
     da_raw = da_cached["day_ahead_price"]
-    # ffill bridges the pre-2025-10 hourly DA onto the 15-min grid. Target rows
-    # take exact values, so an unpublished auction result stays NaN and the ISP is
-    # skipped (ADR-034). Only when this run's day-ahead fetch failed does a missing
-    # target fall back to the latest cached day, flagged in its log entry (ADR-035).
+    # ffill bridges the pre-2025-10 hourly DA onto the 15-min grid. Every target
+    # within the 8 h horizon has a published auction result (D-1 ~11:00 UTC), so a
+    # missing one means a failed fetch or a gap in ENTSO-E's data: it falls back to
+    # the same ISP on the latest cached day and is flagged in its log entry (ADR-035).
     da = da_raw.reindex(grid, method="ffill")
     failed_fetches = _failed_fetches()
     if failed_fetches:
         print(f"FALLBACK: cached data used for failed fetches {failed_fetches}")
-    da_persisted: dict[pd.Timestamp, str] = {}
-    if any(c.startswith("day_ahead") for c in failed_fetches):
-        da_targets, da_persisted = _persist_missing_day_ahead(da_raw, targets_idx)
+    da_targets, da_persisted = _persist_missing_day_ahead(da_raw, targets_idx)
+    if da_persisted:
         print(f"FALLBACK: {len(da_persisted)} target ISPs use persisted day-ahead prices")
-    else:
-        da_targets = da_raw.reindex(targets_idx)
     da.loc[targets_idx] = da_targets
 
     # as_of: every target is decided now, not at its own ISP start (ADR-034).

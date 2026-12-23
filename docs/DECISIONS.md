@@ -1396,10 +1396,18 @@ fail at once. (2) `data/processed` persists between runs via actions/cache;
 months still filling are always re-fetched (`--force-from`), older months come
 from the cache, months before the 90-day window are pruned. A failed fetch
 therefore leaves the last cached prices in place. (3) `backfill_history`
-writes the failed chunks to `data/fetch_status.json`. When that lists a
-day-ahead chunk, a target ISP with no cached auction result takes the same ISP
-from the latest cached day (at most 7 days back). (4) Any entry built after a
-failed fetch carries a `fallback` object in `forecasts.jsonl` (failed chunks,
-latest settled ISP, and `day_ahead_price_from` where persisted). Degraded
-inputs are recorded, never hidden. Without a fetch failure, ADR-034 holds:
-unpublished day-ahead targets are skipped, never filled.
+writes the failed chunks to `data/fetch_status.json`. (4) A target ISP with no
+cached auction result takes the same ISP from the latest cached day (at most 7
+days back). This replaces ADR-034's "skipped, never filled": within the 8 h
+horizon every target's auction result is already published (D-1 ~11:00 UTC),
+so a missing one is a failed fetch or a gap in ENTSO-E's data, not an
+unpublished value. Observed: ENTSO-E returned no NL day-ahead prices for
+2026-12-19 (Amsterdam day) even when re-fetched on 2026-12-23. (5) Any such
+entry carries a `fallback` object in `forecasts.jsonl` (`failed_fetches` and
+`latest_settled_isp` after a failed fetch, `day_ahead_price_from` where a
+value was persisted). Degraded inputs are recorded, never hidden.
+
+Also observed: some "failed" runs logged nothing ("No target ISP has complete
+features") and were marked red only by the false R7 guard, e.g. after an
+imbalance fetch failure left the lag features empty. The persisted cache
+covers that case too.
