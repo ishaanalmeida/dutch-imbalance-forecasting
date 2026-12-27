@@ -265,3 +265,51 @@ def test_fetch_imbalance_prices_does_not_write_empty_partition(
     )
 
     assert list((cache.DATA_ROOT / "processed" / "imbalance_prices").glob("*.parquet")) == []
+
+
+class _HTTPError(Exception):
+    """Stand-in for requests.HTTPError: only `.response.status_code` is read."""
+
+    def __init__(self, status_code: int) -> None:
+        super().__init__(f"{status_code} Server Error")
+        self.response = type("R", (), {"status_code": status_code})()
+
+
+def test_with_retry_retries_5xx_then_succeeds(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr("src.data.entsoe.time.sleep", lambda _s: None)
+    outcomes: list[object] = [_HTTPError(599), _HTTPError(527), "ok"]
+
+    def call() -> str:
+        out = outcomes.pop(0)
+        if isinstance(out, Exception):
+            raise out
+        return str(out)
+
+    assert entsoe._with_retry(call) == "ok"
+    assert outcomes == []
+
+
+def test_with_retry_gives_up_after_last_attempt(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr("src.data.entsoe.time.sleep", lambda _s: None)
+    calls: list[int] = []
+
+    def call() -> str:
+        calls.append(1)
+        raise _HTTPError(503)
+
+    with pytest.raises(_HTTPError):
+        entsoe._with_retry(call)
+    assert len(calls) == len(entsoe.RETRY_DELAYS) + 1
+
+
+def test_with_retry_does_not_retry_client_errors(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr("src.data.entsoe.time.sleep", lambda _s: None)
+    calls: list[int] = []
+
+    def call() -> str:
+        calls.append(1)
+        raise _HTTPError(401)
+
+    with pytest.raises(_HTTPError):
+        entsoe._with_retry(call)
+    assert len(calls) == 1

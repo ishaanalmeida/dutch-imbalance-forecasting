@@ -19,8 +19,10 @@ take/feed split. See `fetch_imbalance_prices`'s own docstring for the sample.
 from __future__ import annotations
 
 import os
+import time
+from collections.abc import Callable
 from datetime import UTC, datetime
-from typing import cast
+from typing import TypeVar, cast
 
 import pandas as pd
 from entsoe.entsoe import EntsoePandasClient
@@ -28,6 +30,32 @@ from entsoe.entsoe import EntsoePandasClient
 from src.data.cache import store_raw, write_frame
 
 NL_DOMAIN = "10YNL----------L"
+
+# Seconds to wait before the 2nd and 3rd attempt. The live job saw ENTSO-E's
+# web-api return 599/527 on ~10% of runs (Nov-Dec 2026); entsoe-py's own retry
+# only covers connection errors, not HTTP 5xx.
+RETRY_DELAYS: tuple[float, ...] = (5.0, 20.0)
+
+T = TypeVar("T")
+
+
+def _status_code(exc: Exception) -> int | None:
+    code = getattr(getattr(exc, "response", None), "status_code", None)
+    return code if isinstance(code, int) else None
+
+
+def _with_retry(call: Callable[[], T]) -> T:
+    """Run an ENTSO-E query, retrying only server-side (5xx) failures."""
+    for delay in RETRY_DELAYS:
+        try:
+            return call()
+        except Exception as exc:
+            code = _status_code(exc)
+            if code is None or code < 500:
+                raise
+            print(f"ENTSO-E returned {code}; retrying in {delay:.0f}s")
+            time.sleep(delay)
+    return call()
 
 
 class MissingTokenError(RuntimeError):
@@ -92,7 +120,7 @@ def fetch_imbalance_prices(start: datetime, end: datetime) -> pd.DataFrame:
     Table 2 (see tests/test_settlement.py).
     """
     s, e = _stamps(start, end)
-    raw = _client().query_imbalance_prices(NL_DOMAIN, start=s, end=e)
+    raw = _with_retry(lambda: _client().query_imbalance_prices(NL_DOMAIN, start=s, end=e))
     df = _normalise_columns(raw.tz_convert("UTC"))
     # ENTSO-E's `Long`/`Short` -> this project's `price_long`/`price_short`.
     # Renamed at the boundary so one vocabulary reaches settlement, evaluation
@@ -106,7 +134,9 @@ def fetch_imbalance_prices(start: datetime, end: datetime) -> pd.DataFrame:
 
 def fetch_day_ahead_prices(start: datetime, end: datetime) -> pd.Series[float]:
     s, e = _stamps(start, end)
-    series = _client().query_day_ahead_prices(NL_DOMAIN, start=s, end=e).tz_convert("UTC")
+    series = _with_retry(
+        lambda: _client().query_day_ahead_prices(NL_DOMAIN, start=s, end=e)
+    ).tz_convert("UTC")
     _record("day_ahead_prices", start, end, series.to_frame("day_ahead_price"))
     named = cast("pd.Series[float]", series.rename("day_ahead_price"))
     if not named.empty:
@@ -117,7 +147,8 @@ def fetch_day_ahead_prices(start: datetime, end: datetime) -> pd.Series[float]:
 def fetch_load_forecast(start: datetime, end: datetime) -> pd.Series[float]:
     s, e = _stamps(start, end)
     series = cast(
-        "pd.Series[float]", _client().query_load_forecast(NL_DOMAIN, start=s, end=e).squeeze()
+        "pd.Series[float]",
+        _with_retry(lambda: _client().query_load_forecast(NL_DOMAIN, start=s, end=e)).squeeze(),
     )
     series = series.tz_convert("UTC")
     _record("load_forecast", start, end, series.to_frame("load_forecast"))
@@ -129,7 +160,7 @@ def fetch_load_forecast(start: datetime, end: datetime) -> pd.Series[float]:
 
 def fetch_wind_solar_forecast(start: datetime, end: datetime) -> pd.DataFrame:
     s, e = _stamps(start, end)
-    raw = _client().query_wind_and_solar_forecast(NL_DOMAIN, start=s, end=e)
+    raw = _with_retry(lambda: _client().query_wind_and_solar_forecast(NL_DOMAIN, start=s, end=e))
     df = _normalise_columns(raw.tz_convert("UTC"))
     _record("wind_solar_forecast", start, end, df)
     if not df.empty:
