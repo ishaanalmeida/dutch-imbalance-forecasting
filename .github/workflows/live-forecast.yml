@@ -74,7 +74,8 @@ jobs:
         if: always()
         run: |
           set -euo pipefail
-          if git log --name-only --pretty=format: -1 | grep -q '^data/'; then
+          # Diff only what this run added: in the depth-1 checkout, git log -1 lists every tracked file (data/*/.gitkeep) as new.
+          if git diff --name-only "${GITHUB_SHA}" HEAD | grep -q '^data/'; then
             echo "::error::A commit touched data/ — R7 violation."
             exit 1
           fi
